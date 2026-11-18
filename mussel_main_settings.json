@@ -1,0 +1,10 @@
+{
+  "series_directory": "D:/MusselVideoAnalysis",
+  "profile": {
+    "mode": "Time-lapse",
+    "capture_interval_s": 5.0,
+    "aquarium_width_mm": 1000.0,
+    "aquarium_height_mm": 1000.0,
+    "mean_shell_length_mm": 22.0
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "2022::20::4": {
+    "mussel_count": 20,
+    "year": 2022,
+    "series": "20",
+    "number": "4",
+    "video_path": "D:\\Movement\\20 ex\\064844AA.MP4",
+    "video_name": "064844AA.MP4",
+    "video_signature": "a5e7786658be07cc018df73e2f16fde0f9c493b2f1f43f1cd33e00ed9f458c0f",
+    "profile": {
+      "mode": "Time-lapse",
+      "capture_interval_s": 5.0,
+      "aquarium_width_mm": 1000.0,
+      "aquarium_height_mm": 1000.0,
+      "mean_shell_length_mm": 22.0
+    },
+    "processing_status": "not_started",
+    "created_at": "2026-11-18T19:01:24"
+  }
+}
