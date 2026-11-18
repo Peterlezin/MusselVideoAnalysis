@@ -1,0 +1,34 @@
+# Python
+.venv/
+.venv-ml/
+__pycache__/
+*.pyc
+
+# Данные и результаты
+dataset/
+training_pool/
+results/
+runs/
+Source/
+
+# Видео и изображения
+*.mp4
+*.MP4
+*.avi
+*.mov
+
+# Веса нейросетей
+*.pt
+*.onnx
+
+# Временные файлы
+*.log
+*.tmp
+
+# Настройки редакторов
+.vscode/
+.idea/
+
+# Извлечённые кадры и вспомогательные изображения
+frames/
+Mussel_Annotation.png

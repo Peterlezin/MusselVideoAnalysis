@@ -1,0 +1,720 @@
+"""Редактор разметки мидий на PySide6. Интерфейс — только на английском."""
+import json
+import sys
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import Qt, QPointF, QRectF, Signal, QTimer
+from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap, QPolygonF
+from PySide6.QtWidgets import (
+    QApplication, QDialog, QHBoxLayout, QLabel, QMainWindow,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget, QSizePolicy,
+)
+
+BASE = Path(__file__).resolve().parent
+IMAGE_DIR = BASE / 'dataset' / 'images'
+LABEL_DIR = BASE / 'dataset' / 'labels'
+STATE_DIR = BASE / 'dataset' / 'annotation_state'
+WINDOW_MAX = (1200, 850)
+THRESHOLD, MIN_AREA, MAX_AREA, BLUR, MORPHOLOGY = 78, 342, 1483, 1, 1
+
+
+def binary_image(image):
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if BLUR:
+        gray = cv2.GaussianBlur(gray, (2 * BLUR + 1, 2 * BLUR + 1), 0)
+    _, mask = cv2.threshold(gray, THRESHOLD, 255, cv2.THRESH_BINARY_INV)
+    if MORPHOLOGY:
+        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=MORPHOLOGY)
+    return mask
+
+
+def make_object(points, manual=False, excluded=False, edited=False):
+    pts = np.asarray(points, dtype=np.int32).reshape(-1, 2)
+    if len(pts) < 3:
+        return None
+    contour = pts.reshape(-1, 1, 2)
+    moments = cv2.moments(contour)
+    if moments['m00']:
+        center = [int(moments['m10'] / moments['m00']), int(moments['m01'] / moments['m00'])]
+    else:
+        center = np.mean(pts, axis=0).astype(int).tolist()
+    return {'contour': pts, 'center': center, 'manual': manual,
+            'excluded': excluded, 'edited': edited}
+
+
+def segment(image, roi):
+    mask = binary_image(image)
+    x, y, w, h = roi
+    outside = np.zeros(mask.shape, np.uint8)
+    outside[y:y + h, x:x + w] = 255
+    mask = cv2.bitwise_and(mask, outside)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    objects = []
+    for c in contours:
+        if MIN_AREA <= cv2.contourArea(c) <= MAX_AREA:
+            obj = make_object(c)
+            if obj:
+                objects.append(obj)
+    return sorted(objects, key=lambda o: (o['center'][1], o['center'][0]))
+
+
+def qimage(image):
+    rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    h, w = rgb.shape[:2]
+    return QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
+
+
+def poly_path(painter, points, color, width=2, fill=None):
+    if len(points) < 3:
+        return
+    polygon = QPolygonF([QPointF(float(x), float(y)) for x, y in points])
+    painter.setPen(QPen(QColor(color), width))
+    painter.setBrush(QColor(fill) if fill else Qt.BrushStyle.NoBrush)
+    painter.drawPolygon(polygon)
+
+
+def near_segment(point, a, b):
+    a, b, point = np.asarray(a, float), np.asarray(b, float), np.asarray(point, float)
+    v = b - a
+    t = float(np.clip(np.dot(point - a, v) / max(np.dot(v, v), 1e-9), 0, 1))
+    return float(np.linalg.norm(point - (a + t * v)))
+
+
+class ContourEditor(QDialog):
+    """Отдельный редактор: вершины полигона и разрез по линии."""
+    def __init__(self, image, obj, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle('Contour Editor')
+        self.setMinimumSize(850, 650)
+        self.image = image
+        self.original = np.asarray(obj['contour'], np.int32).copy()
+        self.points = self.original.copy()
+        self.result = None
+        self.mode = 'edit'
+        self.cut_start = None
+        self.drag_vertex = None
+        self.pan_start = None
+        self.scale = 4.0
+        self.center = np.mean(self.points, axis=0).astype(float)
+
+        layout = QVBoxLayout(self)
+        bar = QHBoxLayout()
+        self.edit_btn = QPushButton('Edit')
+        self.split_btn = QPushButton('Split')
+        self.reset_btn = QPushButton('Reset')
+        self.apply_btn = QPushButton('Apply')
+        self.cancel_btn = QPushButton('Cancel')
+        for button in (self.edit_btn, self.split_btn, self.reset_btn, self.apply_btn, self.cancel_btn):
+            bar.addWidget(button)
+        layout.addLayout(bar)
+        self.help = QLabel('Edit: drag vertices; double-click edge to add; right-click vertex to remove. Wheel: zoom; middle-drag: pan.')
+        layout.addWidget(self.help)
+        self.view = EditorCanvas(self)
+        layout.addWidget(self.view, 1)
+        self.edit_btn.clicked.connect(lambda: self.set_mode('edit'))
+        self.split_btn.clicked.connect(lambda: self.set_mode('split'))
+        self.reset_btn.clicked.connect(self.reset)
+        self.apply_btn.clicked.connect(self.apply)
+        self.cancel_btn.clicked.connect(self.reject)
+
+    def set_mode(self, mode):
+        self.mode = mode
+        self.cut_start = None
+        self.help.setText('Split: click two boundary points across the joined object.' if mode == 'split'
+                          else 'Edit: drag vertices; double-click edge to add; right-click vertex to remove. Wheel: zoom; middle-drag: pan.')
+        self.view.update()
+
+    def reset(self):
+        self.points = self.original.copy()
+        self.result = None
+        self.cut_start = None
+        self.view.update()
+
+    def split(self, a, b):
+        # Маска создаётся в локальном прямоугольнике для ускорения обработки.
+        pts = np.asarray(self.points, np.int32)
+        minx, miny = np.min(pts, axis=0) - 8
+        maxx, maxy = np.max(pts, axis=0) + 9
+        width, height = int(maxx - minx), int(maxy - miny)
+        if width < 3 or height < 3:
+            return
+        mask = np.zeros((height, width), np.uint8)
+        local = pts - [minx, miny]
+        cv2.fillPoly(mask, [local], 255)
+        p1 = tuple((np.asarray(a, int) - [minx, miny]).tolist())
+        p2 = tuple((np.asarray(b, int) - [minx, miny]).tolist())
+        # Продлеваем разрез на 10 пикселей за границы указанных точек.
+        vec = np.asarray(p2, float) - np.asarray(p1, float)
+        length = np.linalg.norm(vec)
+        if length < 3:
+            return
+        vec /= length
+        pa = tuple(np.rint(np.asarray(p1) - vec * 10).astype(int))
+        pb = tuple(np.rint(np.asarray(p2) + vec * 10).astype(int))
+        cv2.line(mask, pa, pb, 0, 2)
+        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        components = sorted(range(1, n), key=lambda i: stats[i, cv2.CC_STAT_AREA], reverse=True)
+        if len(components) < 2 or stats[components[1], cv2.CC_STAT_AREA] < 15:
+            QMessageBox.warning(self, 'Split failed', 'The cut did not divide the contour into two regions. Try boundary-to-boundary.')
+            return
+        result = []
+        for component in components[:2]:
+            part = np.uint8(labels == component) * 255
+            contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contour = max(contours, key=cv2.contourArea).reshape(-1, 2) + [minx, miny]
+            if len(contour) < 3:
+                return
+            result.append(contour.astype(np.int32))
+        self.result = result
+        self.view.update()
+
+    def apply(self):
+        if self.mode == 'split':
+            if self.result is None:
+                QMessageBox.information(self, 'Split', 'Draw a successful split before applying.')
+                return
+        else:
+            if len(self.points) < 3:
+                return
+            self.result = [self.points.copy()]
+        self.accept()
+
+
+class EditorCanvas(QWidget):
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.editor = editor
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def to_screen(self, p):
+        e = self.editor
+        return QPointF((p[0] - e.center[0]) * e.scale + self.width() / 2,
+                       (p[1] - e.center[1]) * e.scale + self.height() / 2)
+
+    def to_image(self, p):
+        e = self.editor
+        return np.array([(p.x() - self.width() / 2) / e.scale + e.center[0],
+                         (p.y() - self.height() / 2) / e.scale + e.center[1]])
+
+    def paintEvent(self, event):
+        e = self.editor
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor('#252525'))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        h, w = e.image.shape[:2]
+        top_left = self.to_screen((0, 0))
+        painter.drawImage(QRectF(top_left.x(), top_left.y(), w * e.scale, h * e.scale), qimage(e.image))
+        painter.setPen(QPen(QColor('#00e5df'), 2))
+        if e.result is not None and e.mode == 'split':
+            for i, poly in enumerate(e.result):
+                painter.setPen(QPen(QColor('#00e5df' if i == 0 else '#ffcc55'), 3))
+                painter.drawPolygon(QPolygonF([self.to_screen(p) for p in poly]))
+        else:
+            painter.drawPolygon(QPolygonF([self.to_screen(p) for p in e.points]))
+            if e.mode == 'edit':
+                for p in e.points:
+                    pos = self.to_screen(p)
+                    painter.fillRect(QRectF(pos.x()-4, pos.y()-4, 8, 8), QColor('white'))
+        if e.cut_start is not None:
+            pos = self.to_screen(e.cut_start)
+            painter.setPen(QPen(QColor('#ffcc55'), 2))
+            painter.drawEllipse(pos, 5, 5)
+        painter.end()
+
+    def nearest_vertex(self, point):
+        pts = self.editor.points
+        d = np.linalg.norm(pts - point, axis=1)
+        i = int(np.argmin(d))
+        return i if d[i] * self.editor.scale < 13 else None
+
+    def mousePressEvent(self, event):
+        e = self.editor
+        point = self.to_image(event.position())
+        if event.button() == Qt.MouseButton.MiddleButton:
+            e.pan_start = (event.position(), e.center.copy())
+        elif e.mode == 'edit' and event.button() == Qt.MouseButton.LeftButton:
+            e.drag_vertex = self.nearest_vertex(point)
+        elif e.mode == 'edit' and event.button() == Qt.MouseButton.RightButton:
+            i = self.nearest_vertex(point)
+            if i is not None and len(e.points) > 3:
+                e.points = np.delete(e.points, i, axis=0)
+                self.update()
+        elif e.mode == 'split' and event.button() == Qt.MouseButton.LeftButton:
+            if e.cut_start is None:
+                e.cut_start = point
+                e.result = None
+            else:
+                e.split(e.cut_start, point)
+                e.cut_start = None
+            self.update()
+
+    def mouseMoveEvent(self, event):
+        e = self.editor
+        if e.pan_start is not None:
+            start, center = e.pan_start
+            delta = event.position() - start
+            e.center = center - np.array([delta.x(), delta.y()]) / e.scale
+            self.update()
+        elif e.drag_vertex is not None:
+            point = self.to_image(event.position())
+            h, w = e.image.shape[:2]
+            e.points[e.drag_vertex] = np.rint(np.clip(point, [0, 0], [w - 1, h - 1])).astype(int)
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        self.editor.pan_start = None
+        self.editor.drag_vertex = None
+
+    def mouseDoubleClickEvent(self, event):
+        e = self.editor
+        if e.mode != 'edit' or event.button() != Qt.MouseButton.LeftButton:
+            return
+        point = self.to_image(event.position())
+        distances = [near_segment(point, e.points[i], e.points[(i+1) % len(e.points)])
+                     for i in range(len(e.points))]
+        i = int(np.argmin(distances))
+        if distances[i] * e.scale < 18:
+            e.points = np.insert(e.points, i + 1, np.rint(point).astype(int), axis=0)
+            self.update()
+
+    def wheelEvent(self, event):
+        e = self.editor
+        anchor = self.to_image(event.position())
+        e.scale = float(np.clip(e.scale * (1.2 if event.angleDelta().y() > 0 else 1 / 1.2), 0.5, 20))
+        e.center = anchor - np.array([(event.position().x() - self.width()/2) / e.scale,
+                                       (event.position().y() - self.height()/2) / e.scale])
+        self.update()
+
+
+class MainCanvas(QWidget):
+    changed = Signal()
+    def __init__(self, owner):
+        super().__init__(owner)
+        self.owner = owner
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.drag = None
+        self.start = None
+        self.old_roi = None
+        self.add_start = None
+        self.add_end = None
+        self.pending_click = None
+        self.click_timer = QTimer(self)
+        self.click_timer.setSingleShot(True)
+        self.click_timer.timeout.connect(self.finish_single_click)
+
+    def finish_single_click(self):
+        i = self.pending_click
+        self.pending_click = None
+        if i is None or i >= len(self.owner.objects):
+            return
+        if not self.owner.objects[i]["manual"]:
+            self.owner.objects[i]["excluded"] = not self.owner.objects[i]["excluded"]
+        self.owner.selected = i
+        self.owner.mark_modified()
+        self.update()
+
+    @property
+    def scale(self):
+        o = self.owner
+        if o.image is None:
+            return 1.0
+        h, w = o.image.shape[:2]
+        return min(self.width()/w, self.height()/h, 1.0)
+
+    def offset(self):
+        o = self.owner
+        h, w = o.image.shape[:2]
+        s = self.scale
+        return (self.width()-w*s)/2, (self.height()-h*s)/2
+
+    def image_pos(self, pos):
+        ox, oy = self.offset()
+        s = self.scale
+        return np.array([(pos.x()-ox)/s, (pos.y()-oy)/s])
+
+    def screen_pos(self, point):
+        ox, oy = self.offset()
+        return QPointF(float(point[0])*self.scale+ox, float(point[1])*self.scale+oy)
+
+    def handle(self, p):
+        x, y, w, h = self.owner.roi
+        l, r, t, b = x, x+w, y, y+h
+        tol = 7/self.scale
+        L, R, T, B = abs(p[0]-l) <= tol, abs(p[0]-r) <= tol, abs(p[1]-t) <= tol, abs(p[1]-b) <= tol
+        if L and T: return 'tl'
+        if R and T: return 'tr'
+        if L and B: return 'bl'
+        if R and B: return 'br'
+        if L and t-tol <= p[1] <= b+tol: return 'l'
+        if R and t-tol <= p[1] <= b+tol: return 'r'
+        if T and l-tol <= p[0] <= r+tol: return 't'
+        if B and l-tol <= p[0] <= r+tol: return 'b'
+        return None
+
+    def set_handle_cursor(self, handle):
+        cursors = {
+            'l': Qt.CursorShape.SizeHorCursor, 'r': Qt.CursorShape.SizeHorCursor,
+            't': Qt.CursorShape.SizeVerCursor, 'b': Qt.CursorShape.SizeVerCursor,
+            'tl': Qt.CursorShape.SizeFDiagCursor, 'br': Qt.CursorShape.SizeFDiagCursor,
+            'tr': Qt.CursorShape.SizeBDiagCursor, 'bl': Qt.CursorShape.SizeBDiagCursor,
+        }
+        self.setCursor(QCursor(cursors.get(handle, Qt.CursorShape.ArrowCursor)))
+
+    def paintEvent(self, event):
+        o = self.owner
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor('#202020'))
+        if o.image is None:
+            return
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        h, w = o.image.shape[:2]
+        ox, oy = self.offset()
+        painter.drawImage(QRectF(ox, oy, w*self.scale, h*self.scale), qimage(o.image))
+        for i, obj in enumerate(o.objects):
+            color = '#ff4545' if obj['excluded'] else ('#00e5df' if obj['manual'] else '#48e46d')
+            painter.setPen(QPen(QColor(color), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolygon(QPolygonF([self.screen_pos(p) for p in obj['contour']]))
+            if i == o.selected:
+                painter.setPen(QPen(QColor('white'), 2, Qt.PenStyle.DashLine))
+                painter.drawPolygon(QPolygonF([self.screen_pos(p) for p in obj['contour']]))
+            pos = self.screen_pos(obj['center']) + QPointF(7, -7)
+            painter.setPen(QPen(QColor('black'), 4))
+            painter.drawText(pos, str(i+1))
+            painter.setPen(QPen(QColor(color), 1))
+            painter.drawText(pos, str(i+1))
+        x, y, rw, rh = o.roi
+        p1, p2 = self.screen_pos((x, y)), self.screen_pos((x+rw, y+rh))
+        painter.setPen(QPen(QColor('#ffe34d'), 2))
+        painter.drawRect(QRectF(p1, p2))
+        for px, py in ((x, y), (x+rw, y), (x, y+rh), (x+rw, y+rh)):
+            p = self.screen_pos((px, py))
+            painter.fillRect(QRectF(p.x()-4, p.y()-4, 8, 8), QColor('#ffe34d'))
+        if self.add_start is not None and self.add_end is not None:
+            painter.setPen(QPen(QColor('#00e5df'), 2))
+            painter.drawRect(QRectF(self.screen_pos(self.add_start), self.screen_pos(self.add_end)).normalized())
+        painter.end()
+
+    def object_at(self, p):
+        for i in reversed(range(len(self.owner.objects))):
+            c = self.owner.objects[i]['contour'].reshape(-1, 1, 2)
+            if cv2.pointPolygonTest(c, tuple(map(float, p)), False) >= 0:
+                return i
+        return None
+
+    def mousePressEvent(self, event):
+        if self.owner.image is None:
+            return
+        p = self.image_pos(event.position())
+        handle = self.handle(p)
+        if event.button() == Qt.MouseButton.LeftButton:
+            if handle:
+                self.drag, self.start, self.old_roi = handle, p, self.owner.roi.copy()
+            else:
+                i = self.object_at(p)
+                if i is not None:
+                    self.pending_click = i
+                    self.click_timer.start(QApplication.doubleClickInterval())
+                else:
+                    self.click_timer.stop()
+                    self.pending_click = None
+                    self.owner.selected = None
+                    self.update()
+        elif event.button() == Qt.MouseButton.RightButton and not handle:
+            self.add_start = p
+            self.add_end = p
+
+    def mouseMoveEvent(self, event):
+        if self.owner.image is None:
+            return
+        p = self.image_pos(event.position())
+        if self.drag:
+            x, y, w, h = self.old_roi
+            l, r, t, b = x, x+w, y, y+h
+            dx, dy = p-self.start
+            H, W = self.owner.image.shape[:2]
+            if 'l' in self.drag: l = np.clip(l+dx, 0, r-1)
+            if 'r' in self.drag: r = np.clip(r+dx, l+1, W)
+            if 't' in self.drag: t = np.clip(t+dy, 0, b-1)
+            if 'b' in self.drag: b = np.clip(b+dy, t+1, H)
+            self.owner.roi = [int(l), int(t), int(r-l), int(b-t)]
+            self.update()
+        elif self.add_start is not None:
+            self.add_end = p
+            self.update()
+        else:
+            self.set_handle_cursor(self.handle(p))
+
+    def mouseReleaseEvent(self, event):
+        if self.drag:
+            changed = self.old_roi != self.owner.roi
+            self.drag = None
+            if changed:
+                self.owner.resegment_roi()
+            self.update()
+        elif self.add_start is not None and event.button() == Qt.MouseButton.RightButton:
+            self.add_end = self.image_pos(event.position())
+            self.owner.add_rectangle(self.add_start, self.add_end)
+            self.add_start = self.add_end = None
+            self.update()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() != Qt.MouseButton.LeftButton or self.owner.image is None:
+            return
+        p = self.image_pos(event.position())
+        if self.handle(p):
+            return
+        self.click_timer.stop()
+        self.pending_click = None
+        i = self.object_at(p)
+        if i is not None:
+            self.owner.selected = i
+            self.owner.open_editor()
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle('Mussel Annotation - Qt')
+        self.images = sorted(IMAGE_DIR.glob('*.png'))
+        self.index = 0
+        self.image = None
+        self.roi = None
+        self.last_roi = None
+        self.objects = []
+        self.selected = None
+        self.modified = False
+        self.save_message = None
+        self.setMinimumSize(950, 750)
+        self.resize(1280, 960)
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        bar = QHBoxLayout()
+        for name, fn in [('Previous', lambda: self.change_frame(-1)),
+                         ('Next', lambda: self.change_frame(1)),
+                         ('Edit selected', self.open_editor),
+                         ('Delete manual', self.delete_manual),
+                         ('Save', self.save_all)]:
+            btn = QPushButton(name)
+            btn.setFixedHeight(28)
+            btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(fn)
+            bar.addWidget(btn)
+        bar.addStretch(1)
+        layout.addLayout(bar)
+        self.canvas = MainCanvas(self)
+        layout.addWidget(self.canvas, 1)
+        self.info = QLabel('Left click: toggle automatic / select manual | Double click: edit | Right drag: add | Del: delete manual | Ctrl+S: save | Arrows: frames')
+        layout.addWidget(self.info)
+        self.statusBar().showMessage('Ready')
+        if self.images:
+            self.load_frame()
+        else:
+            QMessageBox.warning(self, 'No images', f'No PNG files found in {IMAGE_DIR}')
+
+    def state_path(self):
+        return STATE_DIR / (self.images[self.index].stem + '.json')
+
+    def label_path(self):
+        return LABEL_DIR / (self.images[self.index].stem + '.txt')
+
+    def load_frame(self):
+        self.image = cv2.imread(str(self.images[self.index]))
+        if self.image is None:
+            QMessageBox.warning(self, 'Read error', self.images[self.index].name)
+            return
+        H, W = self.image.shape[:2]
+        self.roi = self.last_roi.copy() if self.last_roi else [0, 0, W, H]
+        x, y, w, h = self.roi
+        x, y = max(0, min(x, W-1)), max(0, min(y, H-1))
+        self.roi = [x, y, max(1, min(w, W-x)), max(1, min(h, H-y))]
+        self.objects = []
+        path = self.state_path()
+        if path.exists():
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
+                self.roi = data['roi']
+                for entry in data['objects']:
+                    obj = make_object(entry['contour'], entry.get('manual', False),
+                                      entry.get('excluded', False), entry.get('edited', False))
+                    if obj:
+                        self.objects.append(obj)
+            except (OSError, KeyError, TypeError, ValueError) as ex:
+                QMessageBox.warning(self, 'State error', str(ex))
+                self.objects = segment(self.image, self.roi)
+        else:
+            self.objects = segment(self.image, self.roi)
+        self.last_roi = self.roi.copy()
+        self.selected = None
+        self.modified = False
+        self.save_message = None
+        self.update_status()
+        self.canvas.update()
+
+    def mark_modified(self):
+        self.modified = True
+        self.save_message = None
+        self.update_status()
+
+    def update_status(self):
+        accepted = sum(not obj['excluded'] for obj in self.objects)
+        prefix = self.save_message if self.save_message else ('Unsaved changes | ' if self.modified else '')
+        self.statusBar().showMessage(
+            f'{prefix}{self.images[self.index].name} | Frame {self.index+1}/{len(self.images)} | '
+            f'Objects {len(self.objects)} | Accepted {accepted} | Selected {self.selected+1 if self.selected is not None else "none"}'
+        )
+
+    def save_state(self):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        data = {'image': self.images[self.index].name, 'roi': self.roi,
+                'objects': [{'contour': o['contour'].tolist(), 'center': o['center'],
+                             'excluded': o['excluded'], 'manual': o['manual'], 'edited': o['edited']}
+                            for o in self.objects]}
+        self.state_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    def save_all(self):
+        if self.image is None:
+            return
+        try:
+            self.save_state()
+            LABEL_DIR.mkdir(parents=True, exist_ok=True)
+            H, W = self.image.shape[:2]
+            lines = []
+            for o in self.objects:
+                if o['excluded']:
+                    continue
+                contour = o['contour'].reshape(-1, 1, 2)
+                eps = 0.002 * cv2.arcLength(contour, True)
+                poly = cv2.approxPolyDP(contour, eps, True).reshape(-1, 2)
+                if len(poly) < 3:
+                    continue
+                coords = ' '.join(f'{float(v):.6f}' for p in poly for v in (p[0]/W, p[1]/H))
+                lines.append('0 ' + coords)
+            self.label_path().write_text('\n'.join(lines), encoding='utf-8')
+        except OSError as ex:
+            QMessageBox.critical(self, 'Save failed', str(ex))
+            self.statusBar().showMessage('Save failed')
+            return
+        self.modified = False
+        self.save_message = f'Saved {len(lines)} objects | JSON: {self.state_path().name} | YOLO: {self.label_path().name} | '
+        self.update_status()
+
+    def change_frame(self, step):
+        next_index = self.index + step
+        if not 0 <= next_index < len(self.images):
+            return
+        self.save_state()
+        self.last_roi = self.roi.copy()
+        self.index = next_index
+        self.load_frame()
+
+    def resegment_roi(self):
+        # Предупреждение: повторная сегментация заменяет правки текущего кадра.
+        reply = QMessageBox.question(self, 'ROI changed',
+                                     'Re-detect objects inside the new ROI? Existing edits on this frame will be replaced.',
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                     QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            self.objects = segment(self.image, self.roi)
+            self.selected = None
+            self.mark_modified()
+        self.update_status()
+        self.canvas.update()
+
+    def add_rectangle(self, a, b):
+        H, W = self.image.shape[:2]
+        x, y, rw, rh = self.roi
+        x1 = max(x, int(min(a[0], b[0])), 0)
+        y1 = max(y, int(min(a[1], b[1])), 0)
+        x2 = min(x+rw, int(max(a[0], b[0])), W)
+        y2 = min(y+rh, int(max(a[1], b[1])), H)
+        if x2-x1 < 5 or y2-y1 < 5:
+            return
+        crop = binary_image(self.image)[y1:y2, x1:x2]
+        contours, _ = cv2.findContours(crop, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        candidates = [c for c in contours if cv2.contourArea(c) >= 10]
+        if not candidates:
+            QMessageBox.information(self, 'Add object', 'No contour found. Try a larger rectangle.')
+            return
+        contour = max(candidates, key=cv2.contourArea).reshape(-1, 2) + [x1, y1]
+        obj = make_object(contour, manual=True)
+        if obj is None:
+            return
+        for existing in self.objects:
+            if cv2.pointPolygonTest(existing['contour'].reshape(-1, 1, 2),
+                                    tuple(map(float, obj['center'])), False) >= 0:
+                QMessageBox.information(self, 'Add object', 'An object already exists here.')
+                return
+        self.objects.append(obj)
+        self.selected = len(self.objects)-1
+        self.mark_modified()
+        self.canvas.update()
+
+    def delete_manual(self):
+        i = self.selected
+        if i is not None and self.objects[i]['manual']:
+            del self.objects[i]
+            self.selected = None
+            self.mark_modified()
+            self.canvas.update()
+
+    def open_editor(self):
+        i = self.selected
+        if i is None or i >= len(self.objects):
+            return
+        original = self.objects[i]
+        editor = ContourEditor(self.image, original, self)
+        if editor.exec() != QDialog.DialogCode.Accepted or editor.result is None:
+            return
+        replacement = []
+        for poly in editor.result:
+            obj = make_object(poly, manual=original['manual'],
+                              excluded=original['excluded'], edited=True)
+            if obj:
+                replacement.append(obj)
+        if not replacement:
+            return
+        if len(replacement) == 2:
+            # Результат Split — две независимые вручную исправленные маски.
+            for obj in replacement:
+                obj['edited'] = True
+        self.objects[i:i+1] = replacement
+        self.selected = i
+        self.mark_modified()
+        self.canvas.update()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_S and event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self.save_all()
+        elif event.key() == Qt.Key.Key_Delete:
+            self.delete_manual()
+        elif event.key() == Qt.Key.Key_Right:
+            self.change_frame(1)
+        elif event.key() == Qt.Key.Key_Left:
+            self.change_frame(-1)
+        elif event.key() == Qt.Key.Key_Escape:
+            self.close()
+        else:
+            super().keyPressEvent(event)
+
+    def closeEvent(self, event):
+        if self.image is not None:
+            self.save_state()
+        event.accept()
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = MainWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    main()
