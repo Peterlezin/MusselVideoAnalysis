@@ -7,5 +7,10 @@
     "mean_shell_length_mm": 22.0,
     "capture_interval_s": 5.0
   },
-  "data_directory": "D:/Movement Analysis"
+  "data_directory": "D:/Movement Analysis",
+  "last_experiment_details": {
+    "mussel_count": 20,
+    "year": 2023,
+    "series": "20"
+  }
 }
