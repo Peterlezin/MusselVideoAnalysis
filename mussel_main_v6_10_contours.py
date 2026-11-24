@@ -738,6 +738,45 @@ class MainWindow(QMainWindow):
                                 f'Cannot remove temporary processing folder:\n{self.work_dir}\n\n{cleanup_error}')
         if not success and not self.abort_requested:
             QMessageBox.warning(self, 'Processing', 'Processing failed or stopped before all frames were completed.\nCheck the console output for details.')
+        if success:
+            # Запускаем весь постпроцессинг автоматически после сохранения треков.
+            self.start_automatic_postprocessing(self.current_folder)
+
+    def start_automatic_postprocessing(self, folder):
+        # Отдельный процесс не блокирует окно при длительной постобработке.
+        if self.worker is not None:
+            return
+        worker = QProcess(self)
+        worker.setWorkingDirectory(str(APP_DIR))
+        worker.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.worker = worker
+        self.postprocess_folder = Path(folder)
+        self.status_label.setText('POST-PROCESSING')
+        worker.finished.connect(self.automatic_postprocessing_finished)
+        worker.start(sys.executable, ['-u', str(APP_DIR / 'mussel_postprocessing_v8.py'), str(folder)])
+        self.refresh_state()
+        self.status_label.setText('POST-PROCESSING')
+
+    def automatic_postprocessing_finished(self, code, status):
+        worker = self.worker
+        if worker is None:
+            return
+        output = bytes(worker.readAllStandardOutput()).decode('utf-8', errors='replace')
+        if output.strip():
+            print(output, flush=True)
+        ok = code == 0 and status == QProcess.ExitStatus.NormalExit
+        worker.deleteLater()
+        self.worker = None
+        self.refresh_state()
+        if not ok:
+            QMessageBox.warning(self, 'Post-processing',
+                                'Automatic post-processing failed. Tracking results are preserved.\n'
+                                'Check the console for details.')
+        else:
+            QMessageBox.information(self, 'Post-processing',
+                'Tracking and post-processing completed.\n'
+                'Edited tracks and population review are saved.\n'
+                'Ambiguous EXTRA fragments require review; population counts were not changed automatically.')
 
     def post_processing(self):
         # Отдельный выбор существующего эксперимента, без импорта видео.
