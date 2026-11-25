@@ -1,2 +1,1 @@
-cd D:\MusselVideoAnalysis
 .\.venv-ml\Scripts\Activate.ps1

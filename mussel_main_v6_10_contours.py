@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMainWindow, QMessageBox, QPushButton, QSpinBox, QVBoxLayout, QWidget,
-    QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QProgressBar,
+    QTableWidget, QTableWidgetItem, QAbstractItemView, QHeaderView, QProgressBar, QInputDialog,
 )
 
 APP_DIR = Path(__file__).resolve().parent
@@ -390,12 +390,11 @@ class MainWindow(QMainWindow):
         processing_menu = self.menuBar().addMenu('Processing')
         self.process_action = processing_menu.addAction('Start Processing', self.start_processing)
         self.tracks_action = processing_menu.addAction('Tracks Viewer', self.tracks_viewer)
-        self.post_action = processing_menu.addAction('Post-processing', self.post_processing)
         view_menu = self.menuBar().addMenu('View')
         view_menu.addAction('Visualization...', self.visualization_placeholder)
         analysis_menu = self.menuBar().addMenu('Analysis')
         self.current_action = analysis_menu.addAction('Analyze Current', self.analyze_current)
-        analysis_menu.addAction('Analyze Existing...', self.analyze_existing)
+        self.existing_analysis_action = analysis_menu.addAction('Analyze Existing...', self.analyze_existing)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -407,9 +406,8 @@ class MainWindow(QMainWindow):
             ('Processing', self.start_processing, 'process_button'),
             ('Edit Video Attributes', self.edit_details, 'edit_button'),
             ('Tracks Viewer', self.tracks_viewer, 'tracks_button'),
-            ('Post-processing', self.post_processing, 'post_button'),
             ('Visualization', self.visualization_placeholder, 'visualization_button'),
-            ('Analyze', self.analyze_current, 'analyze_button'),
+            ('Analyze', self.analyze_from_button, 'analyze_button'),
         ]:
             button = QPushButton(name)
             button.clicked.connect(callback)
@@ -445,6 +443,7 @@ class MainWindow(QMainWindow):
         return bool(self.config.get('data_directory')) and self.data_root().is_dir()
 
     def open_settings(self):
+        if self.worker is not None: return
         dialog = SettingsDialog(self.config, self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -483,6 +482,7 @@ class MainWindow(QMainWindow):
         return proposed if answer == QMessageBox.StandardButton.Yes else None
 
     def import_video(self):
+        if self.worker is not None: return
         if not self.require_root():
             return
         video, _ = QFileDialog.getOpenFileName(self, 'Import Video', '',
@@ -563,8 +563,12 @@ class MainWindow(QMainWindow):
         processed = has_tracks
         for widget in (self.process_button, self.edit_button, self.process_action, self.edit_action):
             widget.setEnabled(loaded and self.worker is None)
-        for widget in (self.tracks_button, self.tracks_action, self.analyze_button, self.current_action):
+        for widget in (self.tracks_button, self.tracks_action):
             widget.setEnabled(processed and self.worker is None)
+        has_edited = bool(loaded and (self.current_folder / f'{self.current_folder.name}_edt.csv').is_file())
+        self.current_action.setEnabled(has_edited and self.worker is None)
+        self.analyze_button.setEnabled(self.worker is None)
+        self.existing_analysis_action.setEnabled(self.worker is None)
         if loaded:
             r = self.current
             self.info.setText(f"Experiment: {self.current_folder.name}  |  Year: {r['year']}  |  Mussels: {r['mussel_count']}  |  Video: {r['video_name']}  |  Profile: {r.get('profile', {}).get('mode', 'Not set')}")
@@ -574,12 +578,9 @@ class MainWindow(QMainWindow):
             self.center.setText('No video loaded')
         elapsed = self.current.get('processing_seconds') if processed else None
         stamp = f' | Processing time: {int(elapsed)//3600:02d}:{int(elapsed)%3600//60:02d}:{int(elapsed)%60:02d}' if elapsed is not None else ''
-        self.status_label.setText('PROCESSING' if self.worker is not None else ('DONE' + stamp if processed else 'READY'))
+        self.status_label.setText('PROCESSING' if self.worker is not None else (('DONE' if self.current.get('processing_status') == 'done' else 'TRACKING SAVED') + stamp if processed else 'READY'))
         # Постпроцессинг выбирает уже обработанный эксперимент с диска.
         # Импортировать видео или загружать его в текущий сеанс не требуется.
-        can_post = self.worker is None and bool(self.config.get('data_directory')) and self.data_root().is_dir()
-        self.post_button.setEnabled(can_post)
-        self.post_action.setEnabled(can_post)
 
     def start_processing(self):
         # Трекер запускается отдельно, чтобы интерфейс оставался отзывчивым.
@@ -714,7 +715,8 @@ class MainWindow(QMainWindow):
                 raw_path = self.current_folder / f'{self.current_folder.name}_raw.csv'
                 shutil.copy2(self.current_folder / f'{self.current_folder.name} tracks.csv', raw_path)
                 self.current['processing_seconds'] = round(time.monotonic() - self.processing_started_at, 1)
-                self.current['processing_status'] = 'done'
+                self.current['processing_status'] = 'tracking_done'
+                self.current['analysis_roi'] = read_json(APP_DIR / 'last_roi.json').get('roi')
                 self.save_current()
             except OSError as exc:
                 success = False
@@ -753,9 +755,14 @@ class MainWindow(QMainWindow):
         self.postprocess_folder = Path(folder)
         self.status_label.setText('POST-PROCESSING')
         worker.finished.connect(self.automatic_postprocessing_finished)
-        worker.start(sys.executable, ['-u', str(APP_DIR / 'mussel_postprocessing_v8.py'), str(folder)])
+        worker.errorOccurred.connect(self.automatic_postprocessing_error)
+        worker.start(sys.executable, ['-u', str(APP_DIR / 'mussel_postprocessing_v9.py'), str(folder)])
         self.refresh_state()
         self.status_label.setText('POST-PROCESSING')
+
+    def automatic_postprocessing_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.automatic_postprocessing_finished(-1, QProcess.ExitStatus.CrashExit)
 
     def automatic_postprocessing_finished(self, code, status):
         worker = self.worker
@@ -767,6 +774,9 @@ class MainWindow(QMainWindow):
         ok = code == 0 and status == QProcess.ExitStatus.NormalExit
         worker.deleteLater()
         self.worker = None
+        self.current['processing_status'] = 'done' if ok else 'postprocessing_failed'
+        self.current['processing_seconds'] = round(time.monotonic() - self.processing_started_at, 1)
+        self.save_current()
         self.refresh_state()
         if not ok:
             QMessageBox.warning(self, 'Post-processing',
@@ -775,46 +785,7 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, 'Post-processing',
                 'Tracking and post-processing completed.\n'
-                'Edited tracks and population review are saved.\n'
-                'Ambiguous EXTRA fragments require review; population counts were not changed automatically.')
-
-    def post_processing(self):
-        # Отдельный выбор существующего эксперимента, без импорта видео.
-        if self.worker is not None or not self.require_root():
-            return
-        experiments = discover_experiments(self.data_root())
-        experiments = [(folder, data) for folder, data in experiments if (
-            (folder / f'{folder.name}_raw.csv').is_file()
-            or (folder / f'{folder.name} tracks.csv').is_file())]
-        if not experiments:
-            QMessageBox.information(self, 'Post-processing',
-                'No experiments with tracking results found in the working data directory.')
-            return
-        dialog = ExistingDialog(experiments, 'Select Experiment for Post-processing', self)
-        # Если в главном окне уже открыт эксперимент, предварительно выделяем его.
-        if self.current_folder is not None:
-            for row, (folder, _) in enumerate(experiments):
-                if folder == self.current_folder:
-                    dialog.table.selectRow(row)
-                    break
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        selected = dialog.selected()
-        if selected is None:
-            return
-        folder, _ = selected
-        try:
-            from mussel_postprocessing_v8 import run
-            result = run(folder)
-            QMessageBox.information(self, 'Post-processing',
-                f"Experiment: {folder.name}\n"
-                f"Temporary EXTRA tracks: {result['temporary_extra_tracks']}\n"
-                f"Long missing episodes: {result['long_missing_episodes']}\n"
-                f"Recovered episodes: {result['accepted_recoveries']}\n"
-                f"Recovered detections: {result['recovered_rows']}\n\n"
-                'Results saved to _edt.csv, recovery log, and fragment review CSVs.')
-        except Exception as exc:
-            QMessageBox.warning(self, 'Post-processing', str(exc))
+                'Edited tracks, recovery log and quality checks are saved.')
 
     def tracks_viewer(self):
         if not self.current_folder:
@@ -849,24 +820,128 @@ class MainWindow(QMainWindow):
         from mussel_visualization_v4 import open_visualization
         open_visualization(folder, self)
 
+    def analyze_from_button(self):
+        # Если текущий эксперимент не готов, предлагаем выбрать обработанный.
+        if self.worker is not None:
+            return
+        if self.current_folder and (self.current_folder / f'{self.current_folder.name}_edt.csv').is_file():
+            self.analyze_current()
+        else:
+            self.analyze_existing()
+
     def analyze_current(self):
-        QMessageBox.information(self, 'Analyze Current',
-            'Analysis engine is not connected yet.')
+        if self.current_folder and self.worker is None:
+            self.start_analysis(self.current_folder, self.current)
 
     def analyze_existing(self):
-        if not self.require_root():
+        if self.worker is not None or not self.require_root():
             return
-        experiments = discover_experiments(self.data_root())
-        experiments = [(folder, data) for folder, data in experiments
-                       if (folder / f'{folder.name} tracks.csv').is_file()]
+        experiments = [(f, d) for f, d in discover_experiments(self.data_root())
+                       if (f / f'{f.name}_edt.csv').is_file()]
         if not experiments:
-            QMessageBox.information(self, 'Analyze Existing', 'No experiments with tracks CSV found.')
+            QMessageBox.information(self, 'Analysis', 'No edited tracks found.')
             return
         dialog = ExistingDialog(experiments, 'Select Experiment for Analysis', self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            folder, _ = dialog.selected()
-            QMessageBox.information(self, 'Analyze Existing',
-                f'Selected: {folder.name}\nThe analysis engine is not connected yet.')
+            self.start_analysis(*dialog.selected())
+
+    def start_analysis(self, folder, metadata):
+        if self.worker is not None:
+            return
+        source = folder / f'{folder.name}_edt.csv'
+        if not source.is_file():
+            QMessageBox.warning(self, 'Analysis', 'Edited tracks not found. Complete processing first.')
+            return
+        # Используем только индивидуальную калибровку эксперимента.
+        saved = read_json(folder / 'analysis_calibration.json')
+        roi = metadata.get('analysis_roi')
+        def dimensions(w, h):
+            try:
+                w, h = float(w), float(h)
+                return (int(w), int(h)) if all(math.isfinite(v) and v >= 1 and v.is_integer() for v in (w,h)) else None
+            except (ValueError, TypeError, OverflowError):
+                return None
+        dims = dimensions(saved.get('roi_width_px'), saved.get('roi_height_px'))
+        if dims is None and isinstance(roi, (list, tuple)) and len(roi) == 4:
+            dims = dimensions(roi[2], roi[3])
+        if dims is None:
+            # Старые треки содержат абсолютные координаты, но не границы ROI.
+            # Восстанавливаем границы визуально по исходному кадру один раз.
+            import cv2
+            from roi_dialog_qt import choose_roi_qt
+            video = metadata.get('video_path', '')
+            if not video or not Path(video).is_file():
+                video, _ = QFileDialog.getOpenFileName(self, 'Locate Original Video', '', 'Video files (*.mp4 *.avi *.mov *.mkv);;All files (*)')
+                if not video:
+                    return
+            cap = cv2.VideoCapture(str(video))
+            try:
+                ok, frame = cap.read()
+            finally:
+                cap.release()
+            if not ok:
+                QMessageBox.warning(self, 'Analysis', 'Cannot read the original video.'); return
+            QMessageBox.information(self, 'Analysis Calibration', 'Select the original aquarium ROI on the first frame. This is required only once for this experiment.')
+            h, w = frame.shape[:2]
+            roi = choose_roi_qt(frame, (0, 0, w, h))
+            if roi is None:
+                return
+            dims = dimensions(roi[2], roi[3])
+            if dims is None:
+                return
+            saved = {'roi': list(roi), 'source': 'manual_original_frame'}
+        rw, rh = dims
+        try:
+            saved.update({'roi_width_px': rw, 'roi_height_px': rh})
+            if isinstance(roi, (list, tuple)) and len(roi) == 4 and dimensions(roi[2], roi[3]) == dims:
+                saved.setdefault('roi', list(roi))
+            write_json(folder / 'analysis_calibration.json', saved)
+        except OSError as exc:
+            QMessageBox.warning(self, 'Analysis', str(exc)); return
+        self.analysis_out = folder / 'Analysis' / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+        worker = QProcess(self); self.worker = worker
+        worker.setWorkingDirectory(str(APP_DIR))
+        worker.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.analysis_log = ''
+        worker.readyReadStandardOutput.connect(self.read_analysis_output)
+        worker.finished.connect(self.analysis_finished)
+        worker.errorOccurred.connect(self.analysis_error)
+        self.abort_requested = False
+        self.refresh_state(); self.status_label.setText('ANALYSIS')
+        self.progress.setRange(0,0); self.progress.setVisible(True)
+        self.abort_button.setEnabled(True); self.abort_button.setVisible(True)
+        worker.start(sys.executable, ['-u',str(APP_DIR/'mussel_analysis_run.py'),str(folder),str(self.analysis_out),'--rw',str(rw),'--rh',str(rh)])
+
+    def read_analysis_output(self):
+        if self.worker is not None:
+            chunk = bytes(self.worker.readAllStandardOutput()).decode('utf-8',errors='replace')
+            self.analysis_log += chunk
+            print(chunk,end='',flush=True)
+
+    def analysis_error(self, error):
+        if error == QProcess.ProcessError.FailedToStart:
+            self.analysis_finished(-1,QProcess.ExitStatus.CrashExit)
+
+    def analysis_finished(self, code, status):
+        if self.worker is None: return
+        self.read_analysis_output()
+        self.worker.deleteLater(); self.worker = None
+        self.progress.setVisible(False); self.progress.setRange(0,100)
+        self.abort_button.setVisible(False); self.abort_button.setEnabled(True)
+        self.refresh_state()
+        result = read_json(self.analysis_out/'summary.json')
+        if code != 0 or status != QProcess.ExitStatus.NormalExit or self.abort_requested or not result:
+            QMessageBox.warning(self,'Analysis','Analysis stopped or failed. Tracking data are unchanged.\n'+self.analysis_log[-1200:]); return
+        QMessageBox.information(self,'Analysis Complete',
+            f"Final aggregates: {result['final']}\nAggregated individuals: {result['aggregated']}\n"
+            f"Members: {' | '.join(result['members'])}\n\nResults: {self.analysis_out}")
+
+    def closeEvent(self, event):
+        if self.worker is not None:
+            QMessageBox.warning(self,'Busy','Stop or finish the current operation before closing.')
+            event.ignore()
+        else:
+            event.accept()
 
 
 def main():
