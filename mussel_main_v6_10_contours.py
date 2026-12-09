@@ -395,6 +395,7 @@ class MainWindow(QMainWindow):
         analysis_menu = self.menuBar().addMenu('Analysis')
         self.current_action = analysis_menu.addAction('Analyze Current', self.analyze_current)
         self.existing_analysis_action = analysis_menu.addAction('Analyze Existing...', self.analyze_existing)
+        analysis_menu.addAction('View Results...', self.view_analysis_results)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -922,6 +923,18 @@ class MainWindow(QMainWindow):
         if error == QProcess.ProcessError.FailedToStart:
             self.analysis_finished(-1,QProcess.ExitStatus.CrashExit)
 
+    def view_analysis_results(self):
+        path = QFileDialog.getExistingDirectory(self, 'Select Analysis Results Folder', str(getattr(self, 'analysis_out', APP_DIR)))
+        if path:
+            self.open_analysis_results(Path(path))
+
+    def open_analysis_results(self, folder):
+        try:
+            from mussel_analysis_results import AnalysisResults
+            AnalysisResults(folder, self).exec()
+        except Exception as exc:
+            QMessageBox.warning(self, 'Analysis Results', str(exc))
+
     def analysis_finished(self, code, status):
         if self.worker is None: return
         self.read_analysis_output()
@@ -935,6 +948,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self,'Analysis Complete',
             f"Final aggregates: {result['final']}\nAggregated individuals: {result['aggregated']}\n"
             f"Members: {' | '.join(result['members'])}\n\nResults: {self.analysis_out}")
+
+        self.open_analysis_results(self.analysis_out)
 
     def closeEvent(self, event):
         if self.worker is not None:
