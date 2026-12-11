@@ -179,7 +179,7 @@ def run(source,lifecycle,out,sx,sy,dt,L,count):
     m=pd.DataFrame(meetings,columns='meeting_id kind id_a id_b aggregate_id start_frame end_frame duration_s min_distance_mm status outcome origin parent_meeting_id'.split()); c=pd.DataFrame(contacts,columns='meeting_id id_a id_b aggregate_id start_frame end_frame outcome source'.split()); p=pd.DataFrame(reactions,columns='meeting_id frame individual pattern outcome'.split())
     for name,df in [('meetings',m),('collisions',c),('reactions',p)]: df.to_csv(out/f'{name}.csv',index=False)
     pd.DataFrame(continuations,columns=['parent_meeting_id','frame','candidates','child_meeting_id','status']).to_csv(out/'continuations.csv',index=False)
-    pd.DataFrame(diagnostics).to_csv(out/'reconciliation.csv',index=False)
+    pd.DataFrame(diagnostics,columns=['onset_frame','confirmed_frame','individuals','aggregate_id','outcome','meeting_id','method']).to_csv(out/'reconciliation.csv',index=False)
     print(m.groupby(['kind','outcome']).size()); print(c.outcome.value_counts()); print(p.pattern.value_counts())
 if __name__=='__main__':
     p=argparse.ArgumentParser(); p.add_argument('source'); p.add_argument('lifecycle'); p.add_argument('out');

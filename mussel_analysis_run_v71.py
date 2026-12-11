@@ -49,7 +49,7 @@ def run(folder, out, rw, rh, source=None, diagnostics=False):
     print('Calculating aggregate lifecycle...',flush=True)
     lifecycle(source,evidence,out/'lifecycle',sx,sy,dt,L,L+2)
     e=pd.read_csv(out/'lifecycle/events.csv'); t=pd.read_csv(out/'lifecycle/timeline.csv'); last=t[t.frame==n-1]; c=e.event.value_counts()
-    result=dict(version='7.1',meeting_speed_mm_min=1,source=str(source),frames=n,expected_population=count,roi_width_px=rw,roi_height_px=rh,mm_per_px_x=sx,mm_per_px_y=sy,seconds_per_frame=dt,collision_mm=L,detach_mm=L+2,meeting_mm=2*L,speed_mm_min=6,hold_s=300,permanent_s=1800,min_observations=7,**{k:int(c.get(k,0)) for k in ['formation','permanent','join','detach','dissolve','merge','split']},final=int(len(last)),aggregated=int(last['size'].sum()),members=last.members.tolist(),limitations=['EXTRA excluded','Complex multi-group splits not implemented','Final counts may include unobserved members'])
+    result=dict(version='7.1.1',meeting_speed_mm_min=1,source=str(source),frames=n,expected_population=count,roi_width_px=rw,roi_height_px=rh,mm_per_px_x=sx,mm_per_px_y=sy,seconds_per_frame=dt,collision_mm=L,detach_mm=L+2,meeting_mm=2*L,speed_mm_min=6,hold_s=300,permanent_s=1800,min_observations=7,**{k:int(c.get(k,0)) for k in ['formation','permanent','join','detach','dissolve','merge','split']},final=int(len(last)),aggregated=int(last['size'].sum()),members=last.members.tolist(),limitations=['EXTRA excluded','Complex multi-group splits not implemented','Final counts may include unobserved members'])
     last.to_csv(out/'final_aggregates.csv',index=False)
     from mussel_analysis_patterns_v9 import run as patterns
     from mussel_collision_statistics import run as collisions

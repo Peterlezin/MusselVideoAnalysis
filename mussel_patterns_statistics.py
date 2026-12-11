@@ -71,7 +71,9 @@ def run(folder):
             hits=len(set(ids)&set(valid.root_id)); stats.append(dict(kind=kind,pattern=label,count=count,resolved_meetings=hits,denominator=denom,percent=100*hits/denom if denom else None))
         if kind=='Individual meeting':
             for p in ['Passing','Avoidance','Directed movement','Collision']:
-                ids=sub[sub.outcome.str.split(';').apply(lambda x:p in x)].root_id
+                # Пустая маска должна иметь логический тип, иначе pandas выбирает столбцы.
+                mask=sub.outcome.str.split(';').apply(lambda x:p in x).astype(bool)
+                ids=sub.loc[mask,'root_id']
                 q=rr[rr.pattern==p]
                 count=len(q) if p in ['Avoidance','Directed movement'] else len(ids) if p=='Passing' else int((c.kind=='Individual collision').sum())
                 add(p,ids,count)
