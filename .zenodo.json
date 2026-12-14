@@ -1,0 +1,29 @@
+{
+  "title": "MusselVideoAnalysis",
+  "upload_type": "software",
+  "description": "MusselVideoAnalysis is a Python-based software package for automated video analysis of individual locomotion, behavioural interactions, and aggregation dynamics in mussels under experimental conditions. It supports individual detection and tracking, trajectory reconstruction, tracking quality assessment, identification of interindividual encounters, and analysis of aggregation formation, persistence, growth, merging, splitting, and dissolution. The software supports spatial and temporal calibration, region-of-interest selection, manual tracking correction, and export of quantitative results for subsequent statistical analysis. It is intended for experimental marine biology, behavioural ecology, and research on spatial self-organization in benthic invertebrates.",
+  "creators": [
+    {
+      "name": "Lezin, Peter A.",
+      "affiliation": "Zoological Institute RAS",
+      "orcid": "0000-0002-6699-4162"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "Mussels",
+    "Bivalvia",
+    "Mytilus",
+    "Automated video analysis",
+    "Animal tracking",
+    "Behavioural ecology",
+    "Aggregation dynamics",
+    "Collective behaviour",
+    "Spatial self-organization",
+    "Marine biology",
+    "Computer vision",
+    "OpenCV"
+  ],
+  "language": "eng",
+  "version": "7.1.1"
+}
